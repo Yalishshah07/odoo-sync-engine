@@ -1,0 +1,5 @@
+external_id,customer_name,email,phone,company_name,project_title,expected_revenue,notes
+CSV-201,Ayesha Tariq,ayesha@crescenttextiles.pk,+92-300-5551122,Crescent Textiles,Odoo Manufacturing & Inventory,12500.00,Needs batch tracking for yarn lots
+CSV-202,Usman Raza,usman@falconsolar.pk,+92-321-4443322,Falcon Solar,CRM & Field Service Setup,6800.00,35 field technicians across Punjab
+CSV-203,Ayesha Tariq,AYESHA@CRESCENTTEXTILES.PK,+92-300-5551122,Crescent Textiles,Accounting & Payroll Phase 2,5400.00,Follow-up module request
+CSV-204,Broken Record,not-an-email,+92-333-0000000,Test Corp,Invalid Row Test,bad-number,Testing error isolation
