@@ -1,12 +1,14 @@
 from odoo_client import OdooClient, create_demo_session
 from models import IncomingInquiry
+from ledger import SyncLedger
 
 
 class OdooSyncEngine:
-    """Handles duplicate checks and syncs incoming inquiries into Odoo."""
+    """Handles deduplication, local state tracking, and syncing inquiries into Odoo."""
 
-    def __init__(self, client: OdooClient):
+    def __init__(self, client: OdooClient, ledger: SyncLedger):
         self.client = client
+        self.ledger = ledger
 
     def get_or_create_partner(self, inquiry: IncomingInquiry) -> int:
         """Searches Odoo by email. Returns existing partner ID or creates a new one."""
@@ -22,7 +24,6 @@ class OdooSyncEngine:
             print(f"  -> Found existing customer in Odoo: {existing[0]['name']} (ID: {partner_id})")
             return partner_id
 
-        # Not found -> call 'create' on res.partner. Odoo returns the new integer ID!
         new_id = self.client.call_kw(
             model="res.partner",
             method="create",
@@ -31,24 +32,33 @@ class OdooSyncEngine:
         print(f"  -> Created NEW customer in Odoo: {inquiry.customer_name} (ID: {new_id})")
         return new_id
 
-    def sync_inquiry(self, inquiry: IncomingInquiry) -> int:
-        """Cleans an inquiry, links/creates the customer, and creates a CRM Opportunity."""
+    def sync_inquiry(self, inquiry: IncomingInquiry) -> int | None:
+        """Skips already-synced inquiries; otherwise creates partner + CRM lead and logs it."""
         inquiry.clean()
-        print(f"\nProcessing inquiry [{inquiry.external_id}] from {inquiry.customer_name}...")
+        print(f"\nChecking inquiry [{inquiry.external_id}] from {inquiry.customer_name}...")
 
+        # 1. Check local SQLite ledger BEFORE making any Odoo API calls
+        if self.ledger.is_already_synced(inquiry.external_id):
+            print(f"  -> SKIPPED: [{inquiry.external_id}] was already synced previously.")
+            return None
+
+        # 2. Find or create the customer in Odoo
         partner_id = self.get_or_create_partner(inquiry)
 
+        # 3. Create the CRM Opportunity linked to that customer
         lead_id = self.client.call_kw(
             model="crm.lead",
             method="create",
             args=[inquiry.to_lead_vals(partner_id)],
         )
         print(f"  -> Created CRM Opportunity in Odoo (Lead ID: {lead_id})")
+
+        # 4. Record this completed sync in SQLite so it never runs twice
+        self.ledger.record_sync(inquiry.external_id, partner_id, lead_id)
         return lead_id
 
 
 if __name__ == "__main__":
-    # 1. Spin up free Odoo 20 demo sandbox and authenticate
     session = create_demo_session()
     odoo = OdooClient(
         url=session["host"],
@@ -58,7 +68,8 @@ if __name__ == "__main__":
     )
     odoo.authenticate()
 
-    # 2. Simulate 3 incoming website inquiries (Notice #1 and #3 have the SAME email!)
+    ledger = SyncLedger("sync_ledger.db")
+
     sample_inquiries = [
         IncomingInquiry(
             external_id="WEB-101",
@@ -92,7 +103,15 @@ if __name__ == "__main__":
         ),
     ]
 
-    # 3. Run the sync engine
-    engine = OdooSyncEngine(odoo)
-    for item in sample_inquiries:
-        engine.sync_inquiry(item)
+    try:
+        engine = OdooSyncEngine(odoo, ledger)
+
+        print("\n=== RUN 1: Initial Sync ===")
+        for item in sample_inquiries:
+            engine.sync_inquiry(item)
+
+        print("\n=== RUN 2: Simulating Re-run 5 Minutes Later ===")
+        for item in sample_inquiries:
+            engine.sync_inquiry(item)
+    finally:
+        ledger.close()

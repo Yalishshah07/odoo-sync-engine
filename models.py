@@ -27,7 +27,7 @@ class IncomingInquiry:
             "name": self.customer_name,
             "email": self.email,
             "phone": self.phone,
-            "company_type": "person",
+            "is_company": False,
         }
 
     def to_lead_vals(self, partner_id: int) -> dict:
