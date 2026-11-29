@@ -1,7 +1,20 @@
-from odoo_client import OdooClient, create_demo_session
+import logging
+from odoo_client import OdooClient
 from models import IncomingInquiry
 from ledger import SyncLedger
 from loaders import load_inquiries_from_csv
+from config import get_odoo_credentials
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+    handlers=[
+        logging.StreamHandler(),
+        logging.FileHandler("sync_engine.log", encoding="utf-8"),
+    ],
+)
+logger = logging.getLogger("sync_engine")
 
 
 class OdooSyncEngine:
@@ -22,7 +35,7 @@ class OdooSyncEngine:
 
         if existing:
             partner_id = existing[0]["id"]
-            print(f"  -> Found existing customer in Odoo: {existing[0]['name']} (ID: {partner_id})")
+            logger.info("Found existing customer in Odoo: %s (ID: %d)", existing[0]["name"], partner_id)
             return partner_id
 
         new_id = self.client.call_kw(
@@ -30,16 +43,16 @@ class OdooSyncEngine:
             method="create",
             args=[inquiry.to_partner_vals()],
         )
-        print(f"  -> Created NEW customer in Odoo: {inquiry.customer_name} (ID: {new_id})")
+        logger.info("Created NEW customer in Odoo: %s (ID: %d)", inquiry.customer_name, new_id)
         return new_id
 
     def sync_inquiry(self, inquiry: IncomingInquiry) -> str:
         """Syncs one inquiry. Returns status: 'synced', 'skipped', or 'failed'."""
         inquiry.clean()
-        print(f"\nChecking inquiry [{inquiry.external_id}] from {inquiry.customer_name}...")
+        logger.info("Checking inquiry [%s] from %s...", inquiry.external_id, inquiry.customer_name)
 
         if self.ledger.is_already_synced(inquiry.external_id):
-            print(f"  -> SKIPPED: [{inquiry.external_id}] was already synced previously.")
+            logger.info("SKIPPED: [%s] was already synced previously.", inquiry.external_id)
             return "skipped"
 
         try:
@@ -49,11 +62,11 @@ class OdooSyncEngine:
                 method="create",
                 args=[inquiry.to_lead_vals(partner_id)],
             )
-            print(f"  -> Created CRM Opportunity in Odoo (Lead ID: {lead_id})")
+            logger.info("Created CRM Opportunity in Odoo (Lead ID: %d)", lead_id)
             self.ledger.record_sync(inquiry.external_id, partner_id, lead_id)
             return "synced"
         except Exception as exc:
-            print(f"  -> FAILED [{inquiry.external_id}]: {exc}")
+            logger.error("FAILED [%s]: %s", inquiry.external_id, exc)
             return "failed"
 
     def run_batch(self, inquiries: list[IncomingInquiry], parse_errors: list[str]) -> dict:
@@ -61,7 +74,7 @@ class OdooSyncEngine:
         stats = {"synced": 0, "skipped": 0, "failed": len(parse_errors)}
 
         for err in parse_errors:
-            print(f"\n[CSV Parse Error] {err}")
+            logger.warning("CSV Parse Error -> %s", err)
 
         for item in inquiries:
             status = self.sync_inquiry(item)
@@ -71,12 +84,12 @@ class OdooSyncEngine:
 
 
 if __name__ == "__main__":
-    session = create_demo_session()
+    creds = get_odoo_credentials()
     odoo = OdooClient(
-        url=session["host"],
-        db=session["database"],
-        username=session["user"],
-        password=session["password"],
+        url=creds["host"],
+        db=creds["database"],
+        username=creds["user"],
+        password=creds["password"],
     )
     odoo.authenticate()
 
@@ -87,9 +100,11 @@ if __name__ == "__main__":
         engine = OdooSyncEngine(odoo, ledger)
         summary = engine.run_batch(inquiries, parse_errors)
 
-        print("\n=== Sync Run Summary ===")
-        print(f"Synced:  {summary['synced']}")
-        print(f"Skipped: {summary['skipped']}")
-        print(f"Failed:  {summary['failed']}")
+        logger.info(
+            "=== Sync Run Summary | Synced: %d | Skipped: %d | Failed: %d ===",
+            summary["synced"],
+            summary["skipped"],
+            summary["failed"],
+        )
     finally:
         ledger.close()

@@ -1,21 +1,50 @@
+import time
+import logging
 import xmlrpc.client
 import httpx
 
+logger = logging.getLogger(__name__)
+
+
+def create_demo_session(max_retries: int = 3) -> dict:
+    """Requests a temporary free Odoo 20 SaaS demo instance via XML-RPC with retries."""
+    logger.info("Requesting a free Odoo demo database...")
+    for attempt in range(1, max_retries + 1):
+        try:
+            common = xmlrpc.client.ServerProxy("https://demo.odoo.com/start")
+            data = common.start()
+            logger.info("Connected! Server URL: %s | DB: %s", data["host"], data["database"])
+            return data
+        except Exception as exc:
+            if attempt == max_retries:
+                logger.error("Failed to provision Odoo demo session after %d attempts.", attempt)
+                raise
+            wait_seconds = 2 ** (attempt - 1)  # 1s, then 2s
+            logger.warning(
+                "Demo server error (attempt %d/%d): %s. Retrying in %ds...",
+                attempt,
+                max_retries,
+                exc,
+                wait_seconds,
+            )
+            time.sleep(wait_seconds)
+
 
 class OdooClient:
-    """Modern Odoo 19/20 API Client using session-authenticated JSON calls."""
+    """Session-authenticated JSON-RPC client for Odoo 20 with automatic HTTP retries."""
 
-    def __init__(self, url: str, db: str, username: str, password: str):
+    def __init__(self, url: str, db: str, username: str, password: str, max_retries: int = 3):
         self.url = url.rstrip("/")
         self.db = db
         self.username = username
         self.password = password
+        self.max_retries = max_retries
+        self.uid: int | None = None
         # httpx.Client automatically stores and sends session cookies across requests
-        self.client = httpx.Client(base_url=self.url, timeout=30.0)
-        self.uid = None
+        self.session = httpx.Client(base_url=self.url, timeout=30.0)
 
     def authenticate(self) -> int:
-        """Logs in via Odoo's web session endpoint and stores the session cookie."""
+        """Logs into Odoo and stores the session cookie for subsequent call_kw requests."""
         payload = {
             "jsonrpc": "2.0",
             "method": "call",
@@ -25,18 +54,20 @@ class OdooClient:
                 "password": self.password,
             },
         }
-        response = self.client.post("/web/session/authenticate", json=payload)
-        response.raise_for_status()
-        data = response.json()
+        resp = self.session.post("/web/session/authenticate", json=payload)
+        resp.raise_for_status()
+        data = resp.json()
 
         if "error" in data:
-            raise RuntimeError(f"Login failed: {data['error']['data']['message']}")
+            raise RuntimeError(f"Authentication failed: {data['error']['data']['message']}")
 
         self.uid = data["result"]["uid"]
+        logger.info("Authenticated successfully! Odoo User ID (uid): %s", self.uid)
         return self.uid
 
     def call_kw(self, model: str, method: str, args: list, kwargs: dict | None = None):
-        """Executes any ORM method (search_read, create, write) on an Odoo model."""
+        """Executes an Odoo ORM method via JSON-RPC with exponential backoff on transient failures."""
+        endpoint = f"/web/dataset/call_kw/{model}/{method}"
         payload = {
             "jsonrpc": "2.0",
             "method": "call",
@@ -47,47 +78,33 @@ class OdooClient:
                 "kwargs": kwargs or {},
             },
         }
-        response = self.client.post(f"/web/dataset/call_kw/{model}/{method}", json=payload)
-        response.raise_for_status()
-        data = response.json()
 
-        if "error" in data:
-            raise RuntimeError(f"Odoo Error on {model}.{method}: {data['error']['data']['message']}")
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                resp = self.session.post(endpoint, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
 
-        return data["result"]
+                if "error" in data:
+                    raise RuntimeError(
+                        f"Odoo Error on {model}.{method}: {data['error']['data']['message']}"
+                    )
+                return data["result"]
 
-
-def create_demo_session() -> dict:
-    """Provisions a free temporary Odoo 20 database from demo.odoo.com."""
-    print("Requesting a free Odoo demo database...")
-    start_proxy = xmlrpc.client.ServerProxy("https://demo.odoo.com/start")
-    demo_info = start_proxy.start()
-    print(f"Connected! Server URL: {demo_info['host']}")
-    print(f"Database Name: {demo_info['database']}")
-    return demo_info
-
-
-if __name__ == "__main__":
-    session = create_demo_session()
-
-    # Initialize our client and log in
-    odoo = OdooClient(
-        url=session["host"],
-        db=session["database"],
-        username=session["user"],
-        password=session["password"],
-    )
-    uid = odoo.authenticate()
-    print(f"Authenticated successfully! Your Odoo User ID (uid) is: {uid}")
-
-    # Fetch the first 5 companies from res.partner
-    companies = odoo.call_kw(
-        model="res.partner",
-        method="search_read",
-        args=[[["is_company", "=", True]]],
-        kwargs={"fields": ["id", "name", "email", "country_id"], "limit": 5},
-    )
-
-    print("\n--- First 5 Companies in Odoo ---")
-    for company in companies:
-        print(f"ID: {company['id']} | Name: {company['name']} | Email: {company.get('email')}")
+            except (httpx.RequestError, httpx.HTTPStatusError) as exc:
+                if attempt == self.max_retries:
+                    logger.error(
+                        "Network failure on %s.%s after %d attempts.", model, method, attempt
+                    )
+                    raise
+                wait_seconds = 2 ** (attempt - 1)  # 1s, then 2s
+                logger.warning(
+                    "Transient network error on %s.%s (attempt %d/%d): %s. Retrying in %ds...",
+                    model,
+                    method,
+                    attempt,
+                    self.max_retries,
+                    exc,
+                    wait_seconds,
+                )
+                time.sleep(wait_seconds)
